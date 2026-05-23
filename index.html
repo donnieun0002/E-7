@@ -1,0 +1,1113 @@
+import React, { useState, useEffect, useMemo } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, collection, query, onSnapshot, addDoc, updateDoc, deleteDoc, doc, setDoc } from 'firebase/firestore';
+import { 
+  Users, FileCheck, Stamp, PlaneTakeoff, UserCheck, UserMinus, 
+  Settings, Plus, Edit2, Trash2, X, Save, AlertCircle, Loader2, Trophy, ChevronLeft,
+  ArrowRight, ShieldCheck, Building2, Calendar, FileText, PieChart
+} from 'lucide-react';
+
+// --- Firebase Configuration ---
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+
+// --- Constants ---
+const AGENCIES = {
+  '베트남': ['TM글로벌', '드림써비스', '가나교역', '휴먼스파트너', '랑스파트너스(KOICA)'],
+  '인도네시아': ['코인파워', '코인파워(세랑)', 'KESL']
+};
+
+const YEARLY_GOAL = 281;
+
+const INITIAL_FORM_STATE = {
+  country: '베트남',
+  agency: 'TM글로벌',
+  batch: '',
+  jobType: '',
+  date_preliminary: '',
+  date_main: '',
+  date_visa: '',
+  count_preliminary: 0,
+  count_main: 0,
+  count_visa: 0,
+  count_waiting: 0,
+  count_completed: 0,
+  count_dropout: 0,
+  dropout_reason: ''
+};
+
+// 그래프용 컬러 프리셋
+const CHART_COLORS = [
+  'from-blue-500 to-cyan-400',
+  'from-indigo-500 to-purple-400',
+  'from-emerald-500 to-teal-400',
+  'from-amber-500 to-orange-400',
+  'from-rose-500 to-pink-400',
+];
+
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [data, setData] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [isModalOpen, setIsModalOpen] = useState(false);
+  const [editingId, setEditingId] = useState(null);
+  const [formData, setFormData] = useState(INITIAL_FORM_STATE);
+  const [isStarted, setIsStarted] = useState(false);
+  
+  const [showPasswordModal, setShowPasswordModal] = useState(false);
+  const [passwordInput, setPasswordInput] = useState('');
+  const [passwordError, setPasswordError] = useState(false);
+
+  const [isDropoutModalOpen, setIsDropoutModalOpen] = useState(false);
+  const [currentDropoutData, setCurrentDropoutData] = useState(null);
+
+  const [currentE7, setCurrentE7] = useState({ count: 34, jobsText: '조선용접: 20명\n도장: 14명' });
+  const [isCurrentE7ModalOpen, setIsCurrentE7ModalOpen] = useState(false);
+  const [currentE7Edit, setCurrentE7Edit] = useState({ count: 34, jobsText: '' });
+
+  const todayString = useMemo(() => {
+    const d = new Date();
+    const year = d.getFullYear();
+    const month = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${year}.${month}.${day}`;
+  }, []);
+
+  // 입력된 텍스트를 파싱하여 그래프 데이터로 변환
+  const parsedJobsData = useMemo(() => {
+    const text = currentE7.jobsText || '';
+    // 줄바꿈이나 쉼표(,)로 구분된 텍스트를 배열로 나눔
+    const lines = text.split(/[\n,]/).filter(l => l.trim() !== '');
+    const items = [];
+
+    lines.forEach(line => {
+      // 정규식으로 문자와 숫자를 분리 ("조선용접 20명" -> label: "조선용접", count: 20)
+      const match = line.match(/^(.*?)[\s:\-]+(\d+)\s*(명)?\s*$/);
+      if (match) {
+        items.push({ 
+          label: match[1].replace(/[:\-]$/, '').trim(), 
+          count: parseInt(match[2], 10),
+          original: line.trim()
+        });
+      } else {
+        items.push({ label: line.trim(), count: 0, original: line.trim() });
+      }
+    });
+
+    // 인원수가 많은 순으로 정렬
+    return items.sort((a, b) => b.count - a.count);
+  }, [currentE7.jobsText]);
+
+  // --- Firebase Auth & Data Fetching ---
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (error) {
+        console.error("Authentication failed:", error);
+      }
+    };
+    initAuth();
+
+    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+      setUser(currentUser);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    const q = query(collection(db, 'artifacts', appId, 'users', user.uid, 'e7_dashboard_data'));
+    const unsubscribe = onSnapshot(q, (snapshot) => {
+      const docs = [];
+      snapshot.forEach(doc => docs.push({ id: doc.id, ...doc.data() }));
+      setData(docs.reverse());
+      setLoading(false);
+    }, (error) => {
+      console.error("Error fetching data:", error);
+      setLoading(false);
+    });
+
+    const currentE7Ref = doc(db, 'artifacts', appId, 'users', user.uid, 'settings', 'current_e7');
+    const unsubscribeSettings = onSnapshot(currentE7Ref, (docSnap) => {
+      if (docSnap.exists()) {
+        setCurrentE7(docSnap.data());
+      }
+    });
+
+    return () => {
+      unsubscribe();
+      unsubscribeSettings();
+    };
+  }, [user]);
+
+  // --- Calculations ---
+  const totals = useMemo(() => {
+    return data.reduce((acc, curr) => ({
+      preliminary: acc.preliminary + Number(curr.count_preliminary || 0),
+      main: acc.main + Number(curr.count_main || 0),
+      visa: acc.visa + Number(curr.count_visa || 0),
+      waiting: acc.waiting + Number(curr.count_waiting || 0),
+      completed: acc.completed + Number(curr.count_completed || 0),
+      dropout: acc.dropout + Number(curr.count_dropout || 0),
+      sum: acc.sum + Number(curr.count_preliminary || 0) + Number(curr.count_main || 0) + Number(curr.count_visa || 0) + Number(curr.count_waiting || 0) + Number(curr.count_completed || 0)
+    }), { preliminary: 0, main: 0, visa: 0, waiting: 0, completed: 0, dropout: 0, sum: 0 });
+  }, [data]);
+
+  const agencyTotals = useMemo(() => {
+    const acc = {};
+    Object.entries(AGENCIES).forEach(([country, agencies]) => {
+      agencies.forEach(agency => {
+        acc[agency] = { 
+          country, 
+          preliminary: 0, date_preliminary: '',
+          main: 0, date_main: '',
+          visa: 0, date_visa: '',
+          waiting: 0, completed: 0, dropout: 0, sum: 0
+        };
+      });
+    });
+    
+    data.forEach(row => {
+      if (acc[row.agency]) {
+        acc[row.agency].preliminary += Number(row.count_preliminary || 0);
+        if (row.date_preliminary && row.date_preliminary > acc[row.agency].date_preliminary) acc[row.agency].date_preliminary = row.date_preliminary;
+        
+        acc[row.agency].main += Number(row.count_main || 0);
+        if (row.date_main && row.date_main > acc[row.agency].date_main) acc[row.agency].date_main = row.date_main;
+        
+        acc[row.agency].visa += Number(row.count_visa || 0);
+        if (row.date_visa && row.date_visa > acc[row.agency].date_visa) acc[row.agency].date_visa = row.date_visa;
+        
+        acc[row.agency].waiting += Number(row.count_waiting || 0);
+        acc[row.agency].completed += Number(row.count_completed || 0);
+        acc[row.agency].dropout += Number(row.count_dropout || 0);
+        acc[row.agency].sum += Number(row.count_preliminary || 0) + Number(row.count_main || 0) + Number(row.count_visa || 0) + Number(row.count_waiting || 0) + Number(row.count_completed || 0);
+      }
+    });
+    return acc;
+  }, [data]);
+
+  const achievementRate = YEARLY_GOAL > 0 ? ((totals.completed / YEARLY_GOAL) * 100).toFixed(1) : 0;
+
+  // 차수별로 데이터 그룹화
+  const groupedData = useMemo(() => {
+    const groups = {};
+    data.forEach(row => {
+      const batch = row.batch || '미지정 차수';
+      if (!groups[batch]) groups[batch] = [];
+      groups[batch].push(row);
+    });
+    // 차수명 기준 내림차순 정렬 (최신 차수가 위로 오도록)
+    return Object.keys(groups)
+      .sort((a, b) => b.localeCompare(a))
+      .map(batch => ({
+        batch,
+        items: groups[batch]
+      }));
+  }, [data]);
+
+  // --- Handlers ---
+  const handleInputChange = (e) => {
+    const { name, value, type } = e.target;
+    setFormData(prev => ({
+      ...prev,
+      [name]: type === 'number' ? Number(value) : value,
+      ...(name === 'country' && { agency: AGENCIES[value][0] })
+    }));
+  };
+
+  const openModal = (item = null) => {
+    if (item) {
+      setFormData(item);
+      setEditingId(item.id);
+    } else {
+      setFormData(INITIAL_FORM_STATE);
+      setEditingId(null);
+    }
+    setIsModalOpen(true);
+  };
+
+  const closeModal = () => {
+    setIsModalOpen(false);
+    setFormData(INITIAL_FORM_STATE);
+    setEditingId(null);
+  };
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    if (!user) return;
+    try {
+      if (editingId) {
+        await updateDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'e7_dashboard_data', editingId), formData);
+      } else {
+        await addDoc(collection(db, 'artifacts', appId, 'users', user.uid, 'e7_dashboard_data'), {
+          ...formData,
+          createdAt: new Date().toISOString()
+        });
+      }
+      closeModal();
+    } catch (error) {
+      console.error("Error saving document: ", error);
+    }
+  };
+
+  const handleDelete = async (id) => {
+    if (!user || !window.confirm("이 차수 데이터를 정말 삭제하시겠습니까?")) return;
+    try {
+      await deleteDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'e7_dashboard_data', id));
+    } catch (error) {
+      console.error("Error deleting document: ", error);
+    }
+  };
+
+  const handleSaveCurrentE7 = async () => {
+    if (!user) return;
+    try {
+      await setDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'settings', 'current_e7'), currentE7Edit);
+      setIsCurrentE7ModalOpen(false);
+    } catch (error) {
+      console.error("Error saving current E7 data: ", error);
+    }
+  };
+
+  const openCurrentE7Modal = () => {
+    setCurrentE7Edit(currentE7);
+    setIsCurrentE7ModalOpen(true);
+  };
+
+  const openDropoutModal = (agency, batch, count, reason) => {
+    setCurrentDropoutData({ agency, batch, count, reason });
+    setIsDropoutModalOpen(true);
+  };
+
+  // --- UI Components ---
+  const KpiCard = ({ title, count, icon: Icon, colorClass }) => (
+    <div className="bg-white rounded-[24px] p-6 shadow-[0_2px_12px_rgba(0,0,0,0.03)] border border-gray-100 flex flex-col justify-between items-start transition-transform hover:scale-[1.02] duration-300">
+      <div className={`p-3 rounded-2xl mb-4 ${colorClass}`}>
+        <Icon size={24} strokeWidth={2} />
+      </div>
+      <div className="space-y-1">
+        <h3 className="text-sm font-medium text-gray-500">{title}</h3>
+        <p className="text-3xl font-bold text-gray-900 tracking-tight">{count.toLocaleString()} <span className="text-lg text-gray-400 font-normal">명</span></p>
+      </div>
+    </div>
+  );
+
+  if (loading) {
+    return (
+      <div className="min-h-screen bg-[#F5F5F7] flex items-center justify-center">
+        <Loader2 className="animate-spin text-blue-500" size={40} />
+      </div>
+    );
+  }
+
+  if (!isStarted) {
+    return (
+      <div className="min-h-screen bg-[#FBFBFD] flex flex-col items-center justify-center p-6 relative overflow-hidden font-sans selection:bg-blue-200">
+        <div className="absolute top-[-20%] left-[-10%] w-[70%] h-[70%] bg-blue-400/10 rounded-full blur-[140px] pointer-events-none mix-blend-multiply"></div>
+        <div className="absolute bottom-[-20%] right-[-10%] w-[70%] h-[70%] bg-indigo-400/10 rounded-full blur-[140px] pointer-events-none mix-blend-multiply"></div>
+
+        <div className="bg-white/60 backdrop-blur-3xl p-10 md:p-14 rounded-[40px] shadow-[0_24px_80px_rgba(0,0,0,0.04)] border border-white/80 text-center max-w-[540px] w-full relative z-10 animate-in fade-in zoom-in-95 duration-700 ring-1 ring-gray-900/5">
+          <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-blue-50 border border-blue-100 text-blue-600 text-xs font-semibold tracking-wide mb-8">
+            <ShieldCheck size={14} />
+            <span>안전한 데이터 관리</span>
+          </div>
+          <div className="w-24 h-24 bg-gradient-to-tr from-[#0071E3] to-[#4396E6] rounded-[28px] flex items-center justify-center mx-auto mb-8 shadow-[0_12px_24px_-8px_rgba(0,113,227,0.4)] border border-blue-400/30 transform transition hover:scale-105 duration-500">
+            <PlaneTakeoff size={44} className="text-white ml-2" strokeWidth={1.5} />
+          </div>
+          <h1 className="text-3xl md:text-[2.5rem] font-extrabold text-[#1D1D1F] mb-5 tracking-tight leading-tight">
+            E-7 직도입 현황 관리
+          </h1>
+          <p className="text-base md:text-[1.05rem] text-[#86868B] mb-12 leading-relaxed font-medium px-4">
+            데이터 기반의 실시간 도입 현황 모니터링 및<br />중개업체별 파이프라인 통합 관리 시스템
+          </p>
+          <button
+            onClick={() => setIsStarted(true)}
+            className="group w-full py-4 md:py-5 bg-[#1D1D1F] hover:bg-[#000000] text-white rounded-[24px] font-semibold text-lg transition-all duration-300 shadow-[0_4px_14px_rgba(0,0,0,0.1)] hover:shadow-[0_8px_24px_rgba(0,0,0,0.15)] flex items-center justify-center gap-2 transform hover:-translate-y-1"
+          >
+            시스템 시작하기
+            <ArrowRight size={20} className="group-hover:translate-x-1 transition-transform" />
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-[#F5F5F7] text-[#1D1D1F] font-sans selection:bg-blue-200">
+      
+      {/* Header */}
+      <header className="sticky top-0 z-10 bg-[#F5F5F7]/80 backdrop-blur-xl border-b border-gray-200/50 px-8 py-5 flex justify-between items-center">
+        <div className="flex items-center gap-4">
+          <button 
+            onClick={() => setIsStarted(false)}
+            className="p-2 -ml-2 text-gray-400 hover:text-gray-900 hover:bg-gray-200/50 rounded-full transition-colors"
+            title="시작 페이지로 돌아가기"
+          >
+            <ChevronLeft size={28} strokeWidth={2.5} />
+          </button>
+          <div>
+            <h1 className="text-2xl font-bold tracking-tight">E-7 인력 직도입 현황</h1>
+            <p className="text-sm text-gray-500 mt-1">실시간 도입 단계별 현황 및 업체별 데이터 관리</p>
+          </div>
+        </div>
+        <div className="flex items-center gap-4">
+          <button 
+            onClick={() => {
+              if (isAdmin) setIsAdmin(false);
+              else setShowPasswordModal(true);
+            }}
+            className={`flex items-center gap-2 px-4 py-2 rounded-full text-sm font-medium transition-all duration-300 ${isAdmin ? 'bg-black text-white shadow-md' : 'bg-white text-gray-600 border border-gray-200 hover:bg-gray-50'}`}
+          >
+            <Settings size={16} />
+            {isAdmin ? '관리자 모드 종료' : '관리자 모드'}
+          </button>
+        </div>
+      </header>
+
+      <main className="max-w-[1400px] mx-auto p-8 space-y-8">
+        
+        {/* Top Cards Grid */}
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+          {/* Current E-7 Employees Section (위치 변경됨) */}
+          <section 
+            onClick={openCurrentE7Modal}
+            className="lg:col-span-1 bg-white rounded-[24px] p-6 shadow-[0_4px_24px_rgba(0,0,0,0.02)] border border-gray-100 flex flex-col justify-center items-center relative group cursor-pointer hover:shadow-[0_8px_32px_rgba(0,0,0,0.06)] transition-all duration-300"
+          >
+            <div className="flex flex-col items-center text-center space-y-2">
+              <div className="bg-indigo-50 p-3 rounded-2xl text-indigo-600 group-hover:scale-110 transition-transform duration-300">
+                <Building2 size={28} strokeWidth={2} />
+              </div>
+              <div>
+                <h2 className="text-base font-bold text-gray-900 flex items-center justify-center gap-2">
+                  현재 직영 E-7 재직 인원
+                  <span className="text-[10px] font-medium text-gray-400 font-normal">({todayString} 기준)</span>
+                </h2>
+                <p className="text-xs text-gray-500 mt-0.5 flex items-center justify-center gap-1">
+                  <PieChart size={12}/> 시각화된 직종별 현황 보기
+                </p>
+              </div>
+              <div className="text-[2.5rem] font-extrabold text-indigo-600 tracking-tight leading-none mt-1">
+                {currentE7.count}<span className="text-xl text-indigo-400 font-bold ml-1">명</span>
+              </div>
+            </div>
+            {isAdmin && (
+              <div className="absolute top-4 right-4 p-1.5 bg-gray-50 text-gray-400 rounded-full group-hover:bg-indigo-50 group-hover:text-indigo-600 transition-colors">
+                <Edit2 size={14} />
+              </div>
+            )}
+          </section>
+
+          {/* Goal Section (위치 변경됨) */}
+          <section className="lg:col-span-2 bg-white rounded-[24px] p-6 shadow-[0_4px_24px_rgba(0,0,0,0.02)] border border-gray-100 flex flex-col justify-center gap-4">
+            <div className="flex items-center gap-4">
+              <div className="bg-blue-50 p-3 rounded-2xl text-[#0071E3]">
+                <Trophy size={28} strokeWidth={2} />
+              </div>
+              <div>
+                <h2 className="text-base font-bold text-gray-900 mb-0.5">올해 E-7 직도입 목표 달성률</h2>
+                <p className="text-xs text-gray-500">목표 인원 <span className="font-semibold text-gray-900">{YEARLY_GOAL}명</span> 중 <span className="font-semibold text-[#0071E3]">{totals.completed}명</span> 입국 완료</p>
+              </div>
+            </div>
+            <div className="w-full mt-1">
+              <div className="flex justify-between items-end mb-1.5">
+                <span className="text-xs font-medium text-gray-500">진행률</span>
+                <span className="text-xl font-bold text-[#0071E3]">{achievementRate}%</span>
+              </div>
+              <div className="h-3 w-full bg-gray-100 rounded-full overflow-hidden">
+                <div 
+                  className="h-full bg-[#0071E3] rounded-full transition-all duration-1000 ease-out"
+                  style={{ width: `${Math.min(achievementRate, 100)}%` }}
+                ></div>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        {/* KPI Funnel Section */}
+        <section>
+          <h2 className="text-lg font-semibold mb-4 px-1">전체 진행 파이프라인 (총계)</h2>
+          {/* 모바일에서는 2칸씩(grid-cols-2) 배치하여 세로 길이를 최적화했습니다. */}
+          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4">
+            <KpiCard title="예비추천" count={totals.preliminary} icon={FileCheck} colorClass="bg-blue-50 text-blue-600" />
+            <KpiCard title="본심사" count={totals.main} icon={Users} colorClass="bg-indigo-50 text-indigo-600" />
+            <KpiCard title="사증심사" count={totals.visa} icon={Stamp} colorClass="bg-purple-50 text-purple-600" />
+            <KpiCard title="입국대기" count={totals.waiting} icon={PlaneTakeoff} colorClass="bg-amber-50 text-amber-600" />
+            <KpiCard title="입국완료" count={totals.completed} icon={UserCheck} colorClass="bg-emerald-50 text-emerald-600" />
+            <KpiCard title="중도이탈" count={totals.dropout} icon={UserMinus} colorClass="bg-red-50 text-red-600" />
+          </div>
+        </section>
+
+        {/* Agency Summary Section */}
+        <section className="bg-white rounded-[32px] shadow-[0_4px_24px_rgba(0,0,0,0.02)] border border-gray-100 overflow-hidden">
+          <div className="p-6 border-b border-gray-100 bg-gray-50/30 flex justify-between items-center">
+            <h2 className="text-lg font-semibold flex items-center gap-2">중개업체별 누적 현황</h2>
+          </div>
+          
+          {/* 데스크탑/태블릿용: 표(Table) 뷰 */}
+          <div className="hidden md:block overflow-x-auto">
+            <table className="w-full text-sm text-left whitespace-nowrap">
+              <thead className="text-xs text-gray-500 bg-white uppercase border-b border-gray-100">
+                <tr>
+                  <th className="px-6 py-4 font-semibold text-center border-r border-gray-100">국가</th>
+                  <th className="px-6 py-4 font-semibold">중개업체</th>
+                  <th className="px-6 py-4 font-semibold text-center text-blue-600 bg-blue-50/30">예비추천</th>
+                  <th className="px-6 py-4 font-semibold text-center text-indigo-600 bg-indigo-50/30">본심사</th>
+                  <th className="px-6 py-4 font-semibold text-center text-purple-600 bg-purple-50/30">사증심사</th>
+                  <th className="px-6 py-4 font-semibold text-center text-amber-600">입국대기</th>
+                  <th className="px-6 py-4 font-semibold text-center text-emerald-600 border-r border-gray-100">입국완료</th>
+                  <th className="px-6 py-4 font-semibold text-center text-gray-700 bg-gray-50">합계</th>
+                  <th className="px-6 py-4 font-semibold text-center text-red-600">이탈</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-gray-50 bg-white">
+                {Object.entries(AGENCIES).map(([country, agencies]) => (
+                  agencies.map((agency, index) => {
+                    const stats = agencyTotals[agency];
+                    return (
+                      <tr key={agency} className="hover:bg-gray-50/50 transition-colors">
+                        {index === 0 && (
+                          <td rowSpan={agencies.length} className="px-6 py-3 text-center border-r border-gray-100 bg-gray-50/30 align-middle">
+                            <span className={`inline-flex items-center justify-center px-3 py-1.5 rounded-md text-[13px] font-bold ${country === '베트남' ? 'bg-red-50 text-red-700' : 'bg-sky-50 text-sky-700'}`}>
+                              {country === '베트남' ? '🇻🇳 베트남' : '🇮🇩 인도네시아'}
+                            </span>
+                          </td>
+                        )}
+                        <td className="px-6 py-3 font-semibold text-gray-900">{agency}</td>
+                        <td className="px-6 py-3 text-center border-l border-gray-50 bg-blue-50/10">
+                          <div className="font-bold text-gray-900 text-base">{stats.preliminary}</div>
+                          <div className="text-gray-400 text-[10px] mt-0.5">{stats.date_preliminary || '-'}</div>
+                        </td>
+                        <td className="px-6 py-3 text-center border-l border-gray-50 bg-indigo-50/10">
+                          <div className="font-bold text-gray-900 text-base">{stats.main}</div>
+                          <div className="text-gray-400 text-[10px] mt-0.5">{stats.date_main || '-'}</div>
+                        </td>
+                        <td className="px-6 py-3 text-center border-l border-gray-50 bg-purple-50/10">
+                          <div className="font-bold text-gray-900 text-base">{stats.visa}</div>
+                          <div className="text-gray-400 text-[10px] mt-0.5">{stats.date_visa || '-'}</div>
+                        </td>
+                        <td className="px-6 py-3 text-center font-bold text-gray-900 text-base border-l border-gray-50">{stats.waiting}</td>
+                        <td className="px-6 py-3 text-center font-bold text-emerald-600 text-base border-l border-r border-gray-50">{stats.completed}</td>
+                        <td className="px-6 py-3 text-center font-bold text-gray-700 text-base bg-gray-50/50">{stats.sum}</td>
+                        <td className="px-6 py-3 text-center border-l border-gray-50">
+                           {stats.dropout > 0 ? (
+                            <span className="font-bold text-red-600 text-base">
+                              {stats.dropout}
+                            </span>
+                           ) : (
+                            <span className="font-medium text-gray-300">-</span>
+                           )}
+                        </td>
+                      </tr>
+                    );
+                  })
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          {/* 모바일 세로 모드용: 카드(Card) 뷰 */}
+          <div className="block md:hidden bg-gray-50/30 p-4 space-y-4">
+            {Object.entries(AGENCIES).map(([country, agencies]) => (
+              agencies.map((agency) => {
+                const stats = agencyTotals[agency];
+                return (
+                  <div key={agency} className="bg-white p-5 rounded-2xl border border-gray-100 shadow-sm">
+                    <div className="flex justify-between items-center mb-4">
+                      <div className="font-bold text-gray-900 text-base">{agency}</div>
+                      <span className={`px-2.5 py-1 rounded-md text-[11px] font-bold ${country === '베트남' ? 'bg-red-50 text-red-700' : 'bg-sky-50 text-sky-700'}`}>
+                        {country === '베트남' ? '🇻🇳 베트남' : '🇮🇩 인니'}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-3 text-center">
+                      <div className="bg-blue-50/50 p-2.5 rounded-xl border border-blue-50">
+                        <div className="text-[10px] text-gray-500 mb-1">예비추천</div>
+                        <div className="font-bold text-gray-800">{stats.preliminary}</div>
+                      </div>
+                      <div className="bg-indigo-50/50 p-2.5 rounded-xl border border-indigo-50">
+                        <div className="text-[10px] text-gray-500 mb-1">본심사</div>
+                        <div className="font-bold text-gray-800">{stats.main}</div>
+                      </div>
+                      <div className="bg-purple-50/50 p-2.5 rounded-xl border border-purple-50">
+                        <div className="text-[10px] text-gray-500 mb-1">사증심사</div>
+                        <div className="font-bold text-gray-800">{stats.visa}</div>
+                      </div>
+                      <div className="bg-amber-50/50 p-2.5 rounded-xl border border-amber-50">
+                        <div className="text-[10px] text-gray-500 mb-1">입국대기</div>
+                        <div className="font-bold text-gray-800">{stats.waiting}</div>
+                      </div>
+                      <div className="bg-emerald-50/50 p-2.5 rounded-xl border border-emerald-50">
+                        <div className="text-[10px] text-emerald-600/80 mb-1">입국완료</div>
+                        <div className="font-bold text-emerald-600">{stats.completed}</div>
+                      </div>
+                      <div className="bg-red-50/50 p-2.5 rounded-xl border border-red-50">
+                        <div className="text-[10px] text-red-500/80 mb-1">중도이탈</div>
+                        <div className="font-bold text-red-600">{stats.dropout}</div>
+                      </div>
+                    </div>
+                    <div className="mt-4 pt-3 border-t border-gray-50 flex justify-between items-center px-1">
+                      <span className="text-sm font-medium text-gray-500">총 진행 합계</span>
+                      <span className="text-base font-bold text-gray-800">{stats.sum}명</span>
+                    </div>
+                  </div>
+                );
+              })
+            ))}
+          </div>
+        </section>
+
+        {/* Data Table Section */}
+        <section className="bg-white rounded-[32px] shadow-[0_4px_24px_rgba(0,0,0,0.02)] border border-gray-100 overflow-hidden">
+          <div className="p-6 border-b border-gray-100 flex justify-between items-center bg-white">
+            <h2 className="text-lg font-semibold flex items-center gap-2">
+              업체 및 차수별 세부 현황
+              <span className="bg-gray-100 text-gray-600 text-xs px-2.5 py-0.5 rounded-full font-medium">{data.length}건</span>
+            </h2>
+            {isAdmin && (
+              <button 
+                onClick={() => openModal()}
+                className="flex items-center gap-2 bg-[#0071E3] hover:bg-[#0077ED] text-white px-5 py-2.5 rounded-full text-sm font-medium transition-colors shadow-sm"
+              >
+                <Plus size={16} />
+                새로운 차수 추가
+              </button>
+            )}
+          </div>
+
+          {data.length === 0 ? (
+            <div className="p-16 flex flex-col items-center justify-center text-center space-y-4">
+              <div className="bg-gray-50 p-4 rounded-full">
+                <AlertCircle size={32} className="text-gray-400" />
+              </div>
+              <div>
+                <p className="text-gray-900 font-medium text-lg">등록된 데이터가 없습니다.</p>
+                <p className="text-gray-500 text-sm mt-1">관리자 모드에서 새로운 차수 데이터를 추가해주세요.</p>
+              </div>
+            </div>
+          ) : (
+            <>
+              {/* 데스크탑/태블릿용: 표(Table) 뷰 */}
+              <div className="hidden md:block overflow-x-auto">
+                <table className="w-full text-sm text-left whitespace-nowrap">
+                  <thead className="text-xs text-gray-500 bg-gray-50/50 uppercase">
+                    <tr>
+                      <th className="px-6 py-4 font-semibold text-center rounded-tl-[24px]">국가</th>
+                      <th className="px-6 py-4 font-semibold">중개업체 / 직종</th>
+                      <th className="px-6 py-4 font-semibold text-center border-l border-gray-100 bg-blue-50/30">예비추천</th>
+                      <th className="px-6 py-4 font-semibold text-center border-l border-gray-100 bg-indigo-50/30">본심사</th>
+                      <th className="px-6 py-4 font-semibold text-center border-l border-gray-100 bg-purple-50/30">사증심사</th>
+                      <th className="px-6 py-4 font-semibold text-center border-l border-gray-100 bg-amber-50/30">대기 / 완료</th>
+                      <th className="px-6 py-4 font-semibold text-center border-l border-gray-100 bg-gray-100/50">합계</th>
+                      <th className="px-6 py-4 font-semibold text-center border-l border-gray-100 bg-red-50/30">이탈</th>
+                      {isAdmin && <th className="px-6 py-4 font-semibold text-center">관리</th>}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-100">
+                    {groupedData.map((group) => (
+                      <React.Fragment key={group.batch}>
+                        {/* 차수 그룹 헤더 */}
+                        <tr className="bg-gray-100/70 border-y border-gray-200">
+                          <td colSpan={isAdmin ? 9 : 8} className="px-6 py-3">
+                            <div className="flex items-center gap-2">
+                              <div className="bg-white p-1.5 rounded-md shadow-sm border border-gray-200">
+                                <Calendar size={16} className="text-blue-600" />
+                              </div>
+                              <span className="font-bold text-gray-900 text-base">{group.batch}</span>
+                              <span className="text-[11px] font-semibold bg-gray-200 text-gray-600 px-2 py-0.5 rounded-full ml-1">
+                                {group.items.length}건
+                              </span>
+                            </div>
+                          </td>
+                        </tr>
+                        {/* 해당 차수의 데이터 목록 */}
+                        {group.items.map((row) => {
+                          const rowSum = Number(row.count_preliminary || 0) + Number(row.count_main || 0) + Number(row.count_visa || 0) + Number(row.count_waiting || 0) + Number(row.count_completed || 0);
+                          return (
+                            <tr key={row.id} className="hover:bg-gray-50/50 transition-colors">
+                              <td className="px-6 py-4 text-center">
+                                <span className={`inline-flex items-center justify-center px-3 py-1 rounded-full text-xs font-medium ${row.country === '베트남' ? 'bg-red-50 text-red-700' : 'bg-sky-50 text-sky-700'}`}>
+                                  {row.country === '베트남' ? '🇻🇳 베트남' : '🇮🇩 인도네시아'}
+                                </span>
+                              </td>
+                              <td className="px-6 py-4">
+                                <div className="font-semibold text-gray-900">{row.agency}</div>
+                                {row.jobType && (
+                                  <div className="mt-1">
+                                    <span className="text-blue-600 bg-blue-50 px-2 py-0.5 rounded-md text-xs font-medium border border-blue-100/50">
+                                      {row.jobType}
+                                    </span>
+                                  </div>
+                                )}
+                              </td>
+                              <td className="px-6 py-4 text-center border-l border-gray-50 bg-blue-50/10">
+                                <div className="font-semibold text-gray-900 text-sm">{row.count_preliminary}</div>
+                                <div className="text-gray-400 text-[10px] mt-0.5">{row.date_preliminary || '-'}</div>
+                              </td>
+                              <td className="px-6 py-4 text-center border-l border-gray-50 bg-indigo-50/10">
+                                <div className="font-semibold text-gray-900 text-sm">{row.count_main}</div>
+                                <div className="text-gray-400 text-[10px] mt-0.5">{row.date_main || '-'}</div>
+                              </td>
+                              <td className="px-6 py-4 text-center border-l border-gray-50 bg-purple-50/10">
+                                <div className="font-semibold text-gray-900 text-sm">{row.count_visa}</div>
+                                <div className="text-gray-400 text-[10px] mt-0.5">{row.date_visa || '-'}</div>
+                              </td>
+                              <td className="px-6 py-4 text-center border-l border-gray-50">
+                                <div className="flex flex-col items-center gap-1">
+                                   <span className="text-xs font-medium text-amber-600 bg-amber-50 px-2 py-0.5 rounded-md w-16">대: {row.count_waiting}</span>
+                                   <span className="text-xs font-medium text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded-md w-16">완: {row.count_completed}</span>
+                                </div>
+                              </td>
+                              <td className="px-6 py-4 text-center border-l border-gray-50 bg-gray-50/50">
+                                <span className="font-bold text-gray-700">{rowSum}</span>
+                              </td>
+                              <td className="px-6 py-4 text-center border-l border-gray-50 bg-red-50/10">
+                                {row.count_dropout > 0 ? (
+                                  <button 
+                                    onClick={() => openDropoutModal(row.agency, row.batch, row.count_dropout, row.dropout_reason)}
+                                    className="font-semibold text-red-600 bg-red-50 hover:bg-red-100 inline-block px-3 py-1 rounded-full underline decoration-red-300 underline-offset-2 transition-colors cursor-pointer"
+                                    title="클릭하여 이탈 사유 보기"
+                                  >
+                                    {row.count_dropout}
+                                  </button>
+                                ) : (
+                                  <span className="font-semibold text-gray-300 inline-block px-3 py-1">-</span>
+                                )}
+                              </td>
+                              {isAdmin && (
+                                <td className="px-6 py-4 text-center border-l border-gray-50">
+                                  <div className="flex items-center justify-center gap-2">
+                                    <button onClick={() => openModal(row)} className="p-1.5 text-gray-400 hover:text-[#0071E3] hover:bg-blue-50 rounded-lg transition-colors">
+                                      <Edit2 size={16} />
+                                    </button>
+                                    <button onClick={() => handleDelete(row.id)} className="p-1.5 text-gray-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors">
+                                      <Trash2 size={16} />
+                                    </button>
+                                  </div>
+                                </td>
+                              )}
+                            </tr>
+                          );
+                        })}
+                      </React.Fragment>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              {/* 모바일 세로 모드용: 카드(Card) 뷰 */}
+              <div className="block md:hidden bg-gray-50/30 p-4 space-y-6">
+                {groupedData.map((group) => (
+                  <div key={group.batch} className="space-y-4">
+                    {/* 차수 그룹 헤더 (모바일) */}
+                    <div className="flex items-center gap-2 ml-1 border-b border-gray-200 pb-2">
+                      <div className="bg-white p-1.5 rounded-md shadow-sm border border-gray-200">
+                        <Calendar size={16} className="text-blue-600" />
+                      </div>
+                      <h3 className="font-bold text-gray-900 text-base">{group.batch}</h3>
+                      <span className="text-[11px] font-semibold bg-gray-200 text-gray-600 px-2 py-0.5 rounded-full ml-1">
+                        {group.items.length}건
+                      </span>
+                    </div>
+
+                    {/* 해당 차수의 데이터 목록 (모바일) */}
+                    {group.items.map((row) => {
+                      const rowSum = Number(row.count_preliminary || 0) + Number(row.count_main || 0) + Number(row.count_visa || 0) + Number(row.count_waiting || 0) + Number(row.count_completed || 0);
+                      return (
+                        <div key={row.id} className="bg-white p-5 rounded-2xl border border-gray-100 shadow-sm relative">
+                          <div className="flex justify-between items-start mb-4">
+                            <div>
+                              <div className="flex items-center gap-2 mb-1.5">
+                                <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${row.country === '베트남' ? 'bg-red-50 text-red-700' : 'bg-sky-50 text-sky-700'}`}>
+                                  {row.country === '베트남' ? '🇻🇳 VN' : '🇮🇩 ID'}
+                                </span>
+                                <span className="font-bold text-gray-900 text-sm">{row.agency}</span>
+                              </div>
+                              {row.jobType && (
+                                <div className="mt-1">
+                                  <span className="text-blue-600 bg-blue-50 px-2 py-0.5 rounded-md text-xs font-medium border border-blue-100/50">
+                                    {row.jobType}
+                                  </span>
+                                </div>
+                              )}
+                            </div>
+                            {isAdmin && (
+                              <div className="flex gap-1 bg-gray-50 p-1 rounded-lg border border-gray-100">
+                                <button onClick={() => openModal(row)} className="p-1.5 text-gray-400 hover:text-[#0071E3] transition-colors"><Edit2 size={16}/></button>
+                                <button onClick={() => handleDelete(row.id)} className="p-1.5 text-gray-400 hover:text-red-600 transition-colors"><Trash2 size={16}/></button>
+                              </div>
+                            )}
+                          </div>
+                          
+                          <div className="grid grid-cols-3 gap-2.5 text-center">
+                            <div className="bg-blue-50/30 p-2 rounded-xl flex flex-col justify-center border border-blue-50/50">
+                              <div className="text-[10px] text-gray-500 mb-0.5">예비 <span className="block text-[8px] text-gray-400 mt-0.5">{row.date_preliminary||'-'}</span></div>
+                              <div className="font-bold text-gray-800 text-sm">{row.count_preliminary}</div>
+                            </div>
+                            <div className="bg-indigo-50/30 p-2 rounded-xl flex flex-col justify-center border border-indigo-50/50">
+                              <div className="text-[10px] text-gray-500 mb-0.5">본심사 <span className="block text-[8px] text-gray-400 mt-0.5">{row.date_main||'-'}</span></div>
+                              <div className="font-bold text-gray-800 text-sm">{row.count_main}</div>
+                            </div>
+                            <div className="bg-purple-50/30 p-2 rounded-xl flex flex-col justify-center border border-purple-50/50">
+                              <div className="text-[10px] text-gray-500 mb-0.5">사증 <span className="block text-[8px] text-gray-400 mt-0.5">{row.date_visa||'-'}</span></div>
+                              <div className="font-bold text-gray-800 text-sm">{row.count_visa}</div>
+                            </div>
+                            <div className="bg-amber-50/30 p-2 rounded-xl flex flex-col justify-center border border-amber-50/50">
+                              <div className="text-[10px] text-gray-500 mb-1">대기</div>
+                              <div className="font-bold text-gray-800 text-sm">{row.count_waiting}</div>
+                            </div>
+                            <div className="bg-emerald-50/30 p-2 rounded-xl flex flex-col justify-center border border-emerald-50/50">
+                              <div className="text-[10px] text-emerald-600/80 mb-1">완료</div>
+                              <div className="font-bold text-emerald-600 text-sm">{row.count_completed}</div>
+                            </div>
+                            <div className="bg-red-50/30 p-2 rounded-xl flex flex-col justify-center border border-red-50/50">
+                              <div className="text-[10px] text-red-500/80 mb-1">이탈</div>
+                              {row.count_dropout > 0 ? (
+                                <button onClick={() => openDropoutModal(row.agency, row.batch, row.count_dropout, row.dropout_reason)} className="font-bold text-red-600 text-sm underline underline-offset-2">
+                                  {row.count_dropout}
+                                </button>
+                              ) : (
+                                <div className="font-bold text-gray-300 text-sm">-</div>
+                              )}
+                            </div>
+                          </div>
+                          
+                          <div className="mt-3 bg-gray-50/80 rounded-xl p-3 flex justify-between items-center border border-gray-100/50">
+                            <span className="text-xs font-semibold text-gray-500">합계 (이탈 제외)</span>
+                            <span className="text-sm font-bold text-gray-800">{rowSum}명</span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
+        </section>
+      </main>
+
+      {/* Current E7 Jobs Graphic Modal */}
+      {isCurrentE7ModalOpen && (
+        <div className="fixed inset-0 bg-gray-900/40 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-[24px] shadow-2xl w-full max-w-md overflow-hidden animate-in fade-in zoom-in-95 duration-200">
+            <div className="p-6 border-b border-gray-100 flex justify-between items-center bg-indigo-50/50">
+              <h3 className="text-lg font-bold text-gray-900 flex items-center gap-2">
+                <PieChart size={20} className="text-indigo-600" />
+                직영 E-7 현황 및 직종 시각화
+              </h3>
+              <button onClick={() => setIsCurrentE7ModalOpen(false)} className="text-gray-400 hover:text-gray-600 hover:bg-gray-200 p-1.5 rounded-full transition-colors">
+                <X size={20} />
+              </button>
+            </div>
+            <div className="p-6">
+              {isAdmin ? (
+                <div className="space-y-4">
+                  <div>
+                    <label className="block text-sm font-medium text-gray-700 mb-1">총 재직 인원(명)</label>
+                    <input 
+                      type="number" min="0"
+                      value={currentE7Edit.count} 
+                      onChange={e => setCurrentE7Edit({...currentE7Edit, count: Number(e.target.value)})} 
+                      className="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:border-transparent outline-none transition-all" 
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-sm font-medium text-gray-700 mb-1">직종별 인원 상세 (텍스트 입력)</label>
+                    <textarea 
+                      value={currentE7Edit.jobsText} 
+                      onChange={e => setCurrentE7Edit({...currentE7Edit, jobsText: e.target.value})} 
+                      rows={4} 
+                      placeholder="예: 조선용접: 20명, 도장: 14명" 
+                      className="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:border-transparent outline-none transition-all resize-none"
+                    ></textarea>
+                    <p className="text-xs text-gray-400 mt-1">※ 입력된 숫자 데이터를 바탕으로 일반 모드에서 그래프가 자동 생성됩니다.</p>
+                  </div>
+                  <button onClick={handleSaveCurrentE7} className="w-full mt-2 py-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-medium shadow-md transition-colors">
+                    현황 저장하기
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-6">
+                  {/* 총원 표시 영역 */}
+                  <div className="flex items-center justify-between p-5 bg-indigo-50 rounded-[20px] border border-indigo-100 shadow-inner">
+                    <span className="font-semibold text-indigo-900">현재 총 재직 인원</span>
+                    <span className="text-3xl font-extrabold text-indigo-600">{currentE7.count}<span className="text-lg font-medium text-indigo-400 ml-1">명</span></span>
+                  </div>
+                  
+                  {/* 시각화 그래프 영역 */}
+                  <div>
+                    <h4 className="text-sm font-semibold text-gray-600 mb-4 flex items-center gap-1.5 border-b border-gray-100 pb-2">
+                      <Users size={16}/> 직종 분표 비율
+                    </h4>
+                    
+                    {parsedJobsData.length > 0 ? (
+                      <div className="space-y-4">
+                        {parsedJobsData.map((job, idx) => {
+                          if (job.count > 0) {
+                            // 전체 인원 대비 비율 계산
+                            const percent = currentE7.count > 0 ? (job.count / currentE7.count) * 100 : 0;
+                            const colorClass = CHART_COLORS[idx % CHART_COLORS.length];
+                            
+                            return (
+                              <div key={idx} className="relative group">
+                                <div className="flex justify-between items-end mb-1.5">
+                                  <span className="text-sm font-bold text-gray-800">{job.label}</span>
+                                  <div className="text-right">
+                                    <span className="text-sm font-bold text-gray-900">{job.count}명</span>
+                                    <span className="text-xs text-gray-400 font-medium ml-1.5 inline-block w-9 text-right">{percent.toFixed(1)}%</span>
+                                  </div>
+                                </div>
+                                <div className="h-3 w-full bg-gray-100 rounded-full overflow-hidden shadow-inner">
+                                  <div 
+                                    className={`h-full bg-gradient-to-r ${colorClass} rounded-full transition-all duration-1000 ease-out`} 
+                                    style={{ width: `${percent}%` }}
+                                  ></div>
+                                </div>
+                              </div>
+                            );
+                          } else {
+                            // 숫자가 파싱되지 않은 일반 텍스트 라인 처리
+                            return <div key={idx} className="text-sm text-gray-600 bg-gray-50 p-2 rounded-lg">{job.original}</div>
+                          }
+                        })}
+                      </div>
+                    ) : (
+                      <div className="text-sm text-gray-400 text-center py-6 bg-gray-50 rounded-xl">
+                        등록된 직종 현황이 없습니다.
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Dropout Reason Modal */}
+      {isDropoutModalOpen && currentDropoutData && (
+        <div className="fixed inset-0 bg-gray-900/40 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-[24px] shadow-2xl w-full max-w-md overflow-hidden animate-in fade-in zoom-in-95 duration-200">
+            <div className="p-6 border-b border-gray-100 flex justify-between items-center bg-red-50/50">
+              <h3 className="text-lg font-bold text-red-900 flex items-center gap-2">
+                <UserMinus size={20} className="text-red-600" />
+                이탈 상세 정보
+              </h3>
+              <button onClick={() => setIsDropoutModalOpen(false)} className="text-gray-400 hover:text-gray-600 hover:bg-gray-200 p-1.5 rounded-full transition-colors">
+                <X size={20} />
+              </button>
+            </div>
+            <div className="p-6 space-y-4">
+              <div className="flex justify-between items-center p-4 bg-gray-50 rounded-xl">
+                <div>
+                  <p className="text-sm font-medium text-gray-500">{currentDropoutData.agency}</p>
+                  <p className="text-lg font-bold text-gray-900">{currentDropoutData.batch}</p>
+                </div>
+                <div className="text-right">
+                  <p className="text-sm font-medium text-gray-500">이탈 인원</p>
+                  <p className="text-2xl font-bold text-red-600">{currentDropoutData.count}명</p>
+                </div>
+              </div>
+              <div>
+                <h4 className="text-sm font-semibold text-gray-900 mb-2">이탈 명단 및 사유</h4>
+                <div className="bg-white border border-gray-200 p-4 rounded-xl text-sm text-gray-700 whitespace-pre-wrap min-h-[100px] leading-relaxed">
+                  {currentDropoutData.reason || '입력된 이탈 사유가 없습니다.'}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Password Modal */}
+      {showPasswordModal && (
+        <div className="fixed inset-0 bg-gray-900/40 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-[24px] shadow-2xl w-full max-w-sm overflow-hidden animate-in fade-in zoom-in-95 duration-200">
+            <div className="p-6">
+              <div className="flex justify-between items-center mb-4">
+                <h3 className="text-lg font-bold text-gray-900">관리자 인증</h3>
+                <button 
+                  onClick={() => {
+                    setShowPasswordModal(false);
+                    setPasswordInput('');
+                    setPasswordError(false);
+                  }} 
+                  className="text-gray-400 hover:text-gray-600 hover:bg-gray-100 p-1.5 rounded-full transition-colors"
+                >
+                  <X size={20} />
+                </button>
+              </div>
+              <form onSubmit={(e) => {
+                e.preventDefault();
+                if (passwordInput === '1024') {
+                  setIsAdmin(true);
+                  setShowPasswordModal(false);
+                  setPasswordInput('');
+                  setPasswordError(false);
+                } else {
+                  setPasswordError(true);
+                }
+              }}>
+                <input
+                  type="password"
+                  placeholder="비밀번호를 입력하세요"
+                  value={passwordInput}
+                  onChange={(e) => {
+                    setPasswordInput(e.target.value);
+                    setPasswordError(false);
+                  }}
+                  className={`w-full px-4 py-3 bg-gray-50 border ${passwordError ? 'border-red-500 focus:ring-red-500' : 'border-gray-200 focus:ring-[#0071E3]'} rounded-xl focus:ring-2 focus:border-transparent outline-none transition-all mb-2`}
+                  autoFocus
+                />
+                {passwordError ? (
+                  <p className="text-red-500 text-sm mb-4 pl-1">비밀번호가 일치하지 않습니다.</p>
+                ) : (
+                  <div className="mb-4 h-5"></div>
+                )}
+                <button type="submit" className="w-full py-3.5 bg-[#1D1D1F] hover:bg-black text-white rounded-xl font-medium transition-colors shadow-md hover:shadow-lg">
+                  인증하기
+                </button>
+              </form>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Admin Add/Edit Modal */}
+      {isModalOpen && (
+        <div className="fixed inset-0 bg-gray-900/40 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-[32px] shadow-2xl w-full max-w-3xl overflow-hidden animate-in fade-in zoom-in-95 duration-200 max-h-[90vh] overflow-y-auto">
+            <div className="flex justify-between items-center p-6 border-b border-gray-100 bg-gray-50/50 sticky top-0 z-10">
+              <h2 className="text-xl font-bold text-gray-900">{editingId ? '차수 데이터 수정' : '새로운 차수 추가'}</h2>
+              <button onClick={closeModal} className="p-2 text-gray-400 hover:text-gray-600 hover:bg-gray-100 rounded-full transition-colors">
+                <X size={20} />
+              </button>
+            </div>
+            
+            <form onSubmit={handleSubmit} className="p-8">
+              <div className="grid grid-cols-1 md:grid-cols-4 gap-6 mb-8">
+                <div>
+                  <label className="block text-sm font-medium text-gray-700 mb-2">국가</label>
+                  <select name="country" value={formData.country} onChange={handleInputChange} className="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl focus:ring-2 focus:ring-[#0071E3] focus:border-transparent outline-none transition-all">
+                    <option value="베트남">베트남</option>
+                    <option value="인도네시아">인도네시아</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-gray-700 mb-2">중개업체</label>
+                  <select name="agency" value={formData.agency} onChange={handleInputChange} className="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl focus:ring-2 focus:ring-[#0071E3] focus:border-transparent outline-none transition-all">
+                    {AGENCIES[formData.country].map(agency => (
+                      <option key={agency} value={agency}>{agency}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-gray-700 mb-2">도입 차수</label>
+                  <input type="text" name="batch" required value={formData.batch} onChange={handleInputChange} className="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl focus:ring-2 focus:ring-[#0071E3] focus:border-transparent outline-none transition-all" placeholder="예: 24년 1차" />
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-gray-700 mb-2">직종</label>
+                  <input type="text" name="jobType" value={formData.jobType || ''} onChange={handleInputChange} className="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl focus:ring-2 focus:ring-[#0071E3] focus:border-transparent outline-none transition-all" placeholder="예: 조선용접" />
+                </div>
+              </div>
+
+              <div className="bg-gray-50 p-6 rounded-[24px] mb-6 border border-gray-100">
+                <h3 className="text-sm font-semibold text-gray-900 mb-4 flex items-center gap-2">
+                  <FileCheck size={16} className="text-blue-500"/> 접수일 및 진행 인원
+                </h3>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+                  <div className="space-y-4">
+                    <div>
+                      <label className="block text-xs font-medium text-gray-500 mb-1">예비추천 접수일</label>
+                      <input type="date" name="date_preliminary" value={formData.date_preliminary} onChange={handleInputChange} className="w-full px-3 py-2 bg-white border border-gray-200 rounded-lg text-sm focus:ring-1 focus:ring-blue-500 outline-none" />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-gray-500 mb-1">예비추천 인원(명)</label>
+                      <input type="number" min="0" name="count_preliminary" value={formData.count_preliminary} onChange={handleInputChange} className="w-full px-3 py-2 bg-white border border-gray-200 rounded-lg text-sm focus:ring-1 focus:ring-blue-500 outline-none" />
+                    </div>
+                  </div>
+                  <div className="space-y-4 border-l border-gray-200 pl-6">
+                    <div>
+                      <label className="block text-xs font-medium text-gray-500 mb-1">본심사 접수일</label>
+                      <input type="date" name="date_main" value={formData.date_main} onChange={handleInputChange} className="w-full px-3 py-2 bg-white border border-gray-200 rounded-lg text-sm focus:ring-1 focus:ring-blue-500 outline-none" />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-gray-500 mb-1">본심사 인원(명)</label>
+                      <input type="number" min="0" name="count_main" value={formData.count_main} onChange={handleInputChange} className="w-full px-3 py-2 bg-white border border-gray-200 rounded-lg text-sm focus:ring-1 focus:ring-blue-500 outline-none" />
+                    </div>
+                  </div>
+                  <div className="space-y-4 border-l border-gray-200 pl-6">
+                    <div>
+                      <label className="block text-xs font-medium text-gray-500 mb-1">사증심사 접수일</label>
+                      <input type="date" name="date_visa" value={formData.date_visa} onChange={handleInputChange} className="w-full px-3 py-2 bg-white border border-gray-200 rounded-lg text-sm focus:ring-1 focus:ring-blue-500 outline-none" />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-gray-500 mb-1">사증심사 인원(명)</label>
+                      <input type="number" min="0" name="count_visa" value={formData.count_visa} onChange={handleInputChange} className="w-full px-3 py-2 bg-white border border-gray-200 rounded-lg text-sm focus:ring-1 focus:ring-blue-500 outline-none" />
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div className="bg-gray-50 p-6 rounded-[24px] border border-gray-100">
+                <h3 className="text-sm font-semibold text-gray-900 mb-4 flex items-center gap-2">
+                  <PlaneTakeoff size={16} className="text-emerald-500"/> 입국 및 이탈 인원
+                </h3>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+                  <div>
+                    <label className="block text-xs font-medium text-gray-500 mb-1">입국대기(명)</label>
+                    <input type="number" min="0" name="count_waiting" value={formData.count_waiting} onChange={handleInputChange} className="w-full px-3 py-2 bg-white border border-gray-200 rounded-lg text-sm focus:ring-1 focus:ring-emerald-500 outline-none" />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-gray-500 mb-1">입국완료(명)</label>
+                    <input type="number" min="0" name="count_completed" value={formData.count_completed} onChange={handleInputChange} className="w-full px-3 py-2 bg-white border border-gray-200 rounded-lg text-sm focus:ring-1 focus:ring-emerald-500 outline-none" />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-red-500 mb-1">중도이탈(명)</label>
+                    <input type="number" min="0" name="count_dropout" value={formData.count_dropout} onChange={handleInputChange} className="w-full px-3 py-2 bg-white border border-red-200 rounded-lg text-sm focus:ring-1 focus:ring-red-500 outline-none" />
+                  </div>
+                </div>
+                
+                {formData.count_dropout > 0 && (
+                  <div className="mt-4 pt-4 border-t border-gray-200 animate-in slide-in-from-top-2">
+                    <label className="block text-xs font-medium text-red-600 mb-2 flex items-center gap-1">
+                      <UserMinus size={14} /> 이탈 명단 및 사유 (선택)
+                    </label>
+                    <textarea 
+                      name="dropout_reason"
+                      value={formData.dropout_reason || ''}
+                      onChange={handleInputChange}
+                      placeholder="예: 홍길동 - 비자 탈락, 김철수 - 개인사정"
+                      rows="3"
+                      className="w-full px-3 py-2 bg-white border border-red-200 rounded-lg text-sm focus:ring-1 focus:ring-red-500 outline-none resize-none"
+                    ></textarea>
+                  </div>
+                )}
+              </div>
+
+              <div className="mt-8 flex justify-end gap-3">
+                <button type="button" onClick={closeModal} className="px-6 py-3 rounded-xl text-sm font-medium text-gray-600 hover:bg-gray-100 transition-colors">
+                  취소
+                </button>
+                <button type="submit" className="flex items-center gap-2 px-8 py-3 rounded-xl text-sm font-medium text-white bg-[#0071E3] hover:bg-[#0077ED] shadow-md transition-all">
+                  <Save size={18} />
+                  {editingId ? '수정 내용 저장' : '새 데이터 저장'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
